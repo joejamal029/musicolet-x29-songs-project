@@ -31,12 +31,14 @@
                 <div class="crop-settings" style="flex: 3; display: flex; gap: 0.5rem; align-items: center; min-width: 300px;">
                     <label style="font-size: 0.9rem; color: var(--text-muted); white-space: nowrap;">Crop Mode:</label>
                     <select id="cropModeSelect" style="flex: 1; padding: 0.5rem; border-radius: 8px; border: 1px solid var(--glass-border); background: rgba(0, 0, 0, 0.4); color: white; outline: none; cursor: pointer;">
-                        <option value="default" selected>Default (720p)</option>
+                        <option value="default" selected>Default (fits screen width)</option>
                         <option value="1080p">1080p Resolution</option>
                         <option value="1440p">1440p Resolution</option>
                         <option value="full">Scan Full Image</option>
                         <option value="custom">Custom Dimensions...</option>
+                        <option value="percent">My Marked Area (any screen size)</option>
                     </select>
+                    <button id="markAreaBtn" class="btn secondary" type="button">Mark area</button>
                 </div>
             </div>
             
@@ -51,6 +53,13 @@
             </div>
 
             
+            <div class="controls options-row">
+                <label for="minutesInput">Minutes of the hour</label>
+                <input type="text" id="minutesInput" value="28-31" placeholder="all" title="29, 28-31, or all to keep every screenshot">
+                <label for="langInput">Text language</label>
+                <input type="text" id="langInput" value="eng" title="Tesseract language codes, e.g. eng+jpn">
+            </div>
+
             <div class="controls">
                 <input type="text" id="folderInput" placeholder="Enter absolute full path to screenshots folder...">
                 <button id="scanBtn" class="btn primary">Scan Folder</button>
@@ -84,6 +93,36 @@
         </main>
     </div>
 
+    <!-- Area marker: the chosen screenshot stays in the browser, nothing is uploaded -->
+    <dialog id="areaDialog" class="area-dialog">
+        <div class="area-side">
+            <h2>Mark the area to read</h2>
+            <p>Open one of your screenshots, then drag a box around the music player: its name, the song and the artist.</p>
+            <input type="file" id="areaFile" accept="image/*" aria-label="Screenshot to measure">
+            <table class="area-table">
+                <thead><tr><th></th><th>Pixels</th><th>Percent</th></tr></thead>
+                <tbody>
+                    <tr><th>Left</th><td data-px="0">–</td><td data-pct="0">–</td></tr>
+                    <tr><th>Top</th><td data-px="1">–</td><td data-pct="1">–</td></tr>
+                    <tr><th>Right</th><td data-px="2">–</td><td data-pct="2">–</td></tr>
+                    <tr><th>Bottom</th><td data-px="3">–</td><td data-pct="3">–</td></tr>
+                    <tr><th>Size</th><td id="areaSize" colspan="2">–</td></tr>
+                </tbody>
+            </table>
+            <label for="areaRegion">For the command line</label>
+            <div class="area-copy">
+                <input type="text" id="areaRegion" readonly>
+                <button id="areaCopy" class="btn secondary" type="button" disabled>Copy</button>
+            </div>
+            <div class="area-actions">
+                <button id="areaUse" class="btn primary" type="button" disabled>Use this area</button>
+                <button id="areaClose" class="btn secondary" type="button">Close</button>
+            </div>
+        </div>
+        <div class="area-stage"><canvas id="areaCanvas" class="hidden"></canvas></div>
+    </dialog>
+
     <script src="/static/script.js"></script>
+    <script src="/static/area.js"></script>
 </body>
 </html>

@@ -1,17 +1,25 @@
 import os
 import re
 import csv
+import sys
 import shutil
 import argparse
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from pathlib import Path
 from PIL import Image
 import pytesseract
-from rapidfuzz import process, fuzz
+from rapidfuzz import fuzz
+
+import matcher
+
+PROJECT_DIR = Path(__file__).resolve().parent
 
 # Global Cache for library matching
 _library_lock = threading.Lock()
-_library_cache = []
+_library_cache = []   # "Artist - Title" strings
+_library_songs = []   # the same songs, prepared for matching
 
 # Musicolet Notification Area Default (720p base)
 # (left, top, right, bottom)
@@ -46,19 +54,49 @@ def _image_median_brightness(gray_image) -> float:
 
 _CROP_REF = (0, 174, 720, 528)   # 720p baseline for proportional scaling
 
-def get_crop_box(img_width: int, img_height: int) -> tuple:
+def get_crop_box(img_width: int, img_height: int, mode: str = "default", custom=None):
     """
-    Scale the notification crop region proportionally to actual image dimensions.
-    CROP_BOX is calibrated for 720p (720x1280). This scales it to any resolution.
+    The area to read, in pixels, or None for the whole image.
+      default  the 720p notification area, scaled to the screenshot's width
+      1080p / 1440p  fixed presets
+      custom   [left, top, right, bottom] in pixels
+      percent  [left, top, right, bottom] in percent, so it fits any size
+      full     no crop
     """
-    scale_x = img_width  / 720.0
-    scale_y = img_height / 1280.0
-    return (
-        0,
-        int(_CROP_REF[1] * scale_y),
-        img_width,                        # always full width — never crop right edge
-        int(_CROP_REF[3] * scale_y),
-    )
+    if mode == "full":
+        return None
+    if mode in ("custom", "percent"):
+        if not custom or len(custom) != 4:
+            raise ValueError("A custom area needs four numbers: left, top, right, bottom.")
+        box = [float(v) for v in custom]
+        if mode == "percent":
+            box = [box[0] * img_width / 100, box[1] * img_height / 100,
+                   box[2] * img_width / 100, box[3] * img_height / 100]
+    elif mode == "default":
+        # Notifications scale with screen width, not height: tall phones just show more of them.
+        scale = img_width / 720.0
+        box = [0, _CROP_REF[1] * scale, img_width, _CROP_REF[3] * scale]
+    elif mode in CROP_PRESETS:
+        box = CROP_PRESETS[mode]
+    else:
+        raise ValueError(f"Unknown crop mode: {mode}")
+    left, top = max(0, round(box[0])), max(0, round(box[1]))
+    right, bottom = min(img_width, round(box[2])), min(img_height, round(box[3]))
+    if right - left < 10 or bottom - top < 10:
+        raise ValueError(f"The area to read is empty or outside this {img_width}x{img_height} screenshot.")
+    return (left, top, right, bottom)
+
+
+def crop_image(img, mode: str = "default", custom=None):
+    box = get_crop_box(*img.size, mode, custom)
+    return (img.crop(box) if box else img).convert("L")
+
+
+def binarize(gray):
+    """Black text on white, whether the screenshot was light or dark."""
+    if _image_median_brightness(gray) < 128:
+        return gray.point(lambda p: 0 if p > 128 else 255)
+    return gray.point(lambda p: 255 if p > 128 else 0)
 
 
 # Tesseract Configuration
@@ -72,12 +110,15 @@ else:
     # Common Windows fallback
     pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
-DB_CSV_PATH = "songs_full_info.csv"
-M3U_TEMPLATE_PATH = "m3u_info.m3u"
-OUTPUT_DIR = "output"
+# Fixed to the project folder so the app works no matter where it is started from.
+DB_CSV_PATH = str(PROJECT_DIR / "songs_full_info.csv")
+M3U_TEMPLATE_PATH = str(PROJECT_DIR / "m3u_info.m3u")
+OUTPUT_DIR = str(PROJECT_DIR / "output")
+
+DEFAULT_MINUTES = "28-31"   # the X:29 ritual, with a little slack
 
 def get_full_library() -> list:
-    global _library_cache
+    global _library_cache, _library_songs
     if _library_cache:
         return _library_cache
     with _library_lock:
@@ -86,7 +127,7 @@ def get_full_library() -> list:
             return _library_cache
         if not os.path.exists(DB_CSV_PATH):
             return []
-        temp = []
+        temp, songs = [], {}
         with open(DB_CSV_PATH, "r", encoding="utf-8") as f:
             reader = csv.reader(f)
             next(reader, None)  # Skip header
@@ -97,6 +138,8 @@ def get_full_library() -> list:
                     combined = f"{artist} - {title}" if artist else title
                     if combined:
                         temp.append(combined)
+                        songs.setdefault(combined, matcher.make_song(combined, artist, title))
+        _library_songs = list(songs.values())
         _library_cache = temp
         print(f"[Library] Successfully loaded {len(_library_cache)} songs into memory.")
         if _library_cache:
@@ -113,27 +156,24 @@ def build_library_from_m3u(m3u_file_path: str):
     """
     if not os.path.exists(m3u_file_path):
         raise FileNotFoundError(f"Provided M3U file not found: {m3u_file_path}")
-        
-    # Copy to our standard template path if it's not already the template
-    if os.path.abspath(m3u_file_path) != os.path.abspath(M3U_TEMPLATE_PATH):
-        # Backup existing M3U template before overwriting (path mappings are irreplaceable)
-        if os.path.exists(M3U_TEMPLATE_PATH):
-            try:
-                shutil.copy2(M3U_TEMPLATE_PATH, f"{M3U_TEMPLATE_PATH}.bak")
-                print(f"[Library] Backed up M3U template to {M3U_TEMPLATE_PATH}.bak")
-            except Exception as e:
-                print(f"[Library] Warning: Failed to backup M3U template: {e}")
+
+    # Read everything before touching existing files, so a bad file can't wipe the library.
+    entries = matcher.read_m3u(m3u_file_path)
+    if not entries:
+        raise ValueError("No songs found in that M3U file. Your existing library was not changed.")
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    is_template = os.path.abspath(m3u_file_path) == os.path.abspath(M3U_TEMPLATE_PATH)
+    for existing in ([DB_CSV_PATH] if is_template else [DB_CSV_PATH, M3U_TEMPLATE_PATH]):
+        if os.path.exists(existing):
+            # Dated names: a second import must not overwrite the backup of the original.
+            root, ext = os.path.splitext(existing)
+            backup = f"{root}.{stamp}{ext}.bak"
+            shutil.copy2(existing, backup)
+            print(f"[Library] Backed up {os.path.basename(existing)} to {os.path.basename(backup)}")
+    if not is_template:
         shutil.copy2(m3u_file_path, M3U_TEMPLATE_PATH)
 
-        
-    # C3 Fix: Backup existing CSV to protect power users from accidental overwrite
-    if os.path.exists(DB_CSV_PATH):
-        try:
-            shutil.copy2(DB_CSV_PATH, f"{DB_CSV_PATH}.bak")
-            print(f"[Library] Created backup of existing database at {DB_CSV_PATH}.bak")
-        except Exception as e:
-            print(f"[Library] Warning: Failed to create database backup: {e}")
-    
     # Standard 14 columns from original Musicolet export
     headers = [
         "System Path (ID)", "Title", "Artist", "Album", "Genre", 
@@ -143,63 +183,17 @@ def build_library_from_m3u(m3u_file_path: str):
     ]
     
     songs = []
-    with open(m3u_file_path, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
+    for name, path, extinf in entries:
+        artist, title = name.split(" - ", 1) if " - " in name else ("", name)
+        # Duration is the first token: "#EXTINF:180,Title" or "#EXTINF:-1 tvg-id=...,Title"
+        token = (extinf.split(",", 1)[0].replace("#EXTINF:", "").split() or ["0"])[0]
+        try:
+            float(token)
+        except ValueError:
+            token = "0"
+        # Same 14 columns as `headers`; an M3U only knows title, artist, duration and path.
+        songs.append(["", title, artist, "", "", "0", token, "0", "0", "0", "0", "0", "0", path])
 
-        
-    for i in range(len(lines) - 1):
-        if lines[i].startswith("#EXTINF"):
-            info_parts = lines[i].split(",", 1)
-            
-            # Parse duration — handle both standard and extended EXTINF formats
-            # Standard:  #EXTINF:180,Title
-            # Extended:  #EXTINF:-1 tvg-id="..." tvg-name="...",Title
-            duration_raw = info_parts[0].replace("#EXTINF:", "").strip()
-            # Duration is always the first token before any space or attribute
-            duration_token = duration_raw.split()[0] if duration_raw else "0"
-            try:
-                float(duration_token)
-                duration = duration_token
-            except ValueError:
-                duration = "0"
-                
-            display_text = info_parts[1].strip() if len(info_parts) > 1 else ""
-            
-            # Skip blank lines between EXTINF and path
-            path_idx = i + 1
-            while path_idx < len(lines) and not lines[path_idx].strip():
-                path_idx += 1
-            path = lines[path_idx].strip() if path_idx < len(lines) else ""
-            if not path or path.startswith("#"):
-                continue
-
-            
-            # Split Artist - Title
-            if " - " in display_text:
-                artist, title = display_text.split(" - ", 1)
-            else:
-                artist = ""
-                title = display_text
-                
-            # Create a row matching the exact 14 columns
-            row = [
-                "",           # System Path (ID)
-                title,        # Title
-                artist,       # Artist
-                "",           # Album
-                "",           # Genre
-                "0",          # Year
-                duration,     # Duration (ms)
-                "0",          # Date Added
-                "0",          # Total Plays
-                "0",          # Last Played Time
-                "0",          # Week Plays
-                "0",          # Month Plays
-                "0",          # Year Plays
-                path          # Phone Path
-            ]
-            songs.append(row)
-            
     # Write the CSV
     with open(DB_CSV_PATH, "w", encoding="utf-8", newline='') as f:
         writer = csv.writer(f)
@@ -213,6 +207,9 @@ def build_library_from_m3u(m3u_file_path: str):
     with _library_lock:
         _library_cache = []
     get_full_library()
+
+MONTH_ORDER = ["January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November", "December"]
 
 # === FILE PARSING ===
 def extract_time_from_filename(filename):
@@ -235,88 +232,61 @@ def extract_date_from_filename(filename):
         return int(y), int(m), int(d)
     return None
 
-def is_within_time_range(time_str):
-    if not time_str:
-        return False
+def scan_folder_for_timeframes(root_folder, minutes: str = DEFAULT_MINUTES, stats: dict = None):
+    """
+    Groups screenshots into Year -> Month -> Week -> files.
+    minutes: minutes of the hour to keep, e.g. "28-31" or "0,29"; "" or "all" keeps every screenshot.
+    stats: pass a dict to receive how many images were found, kept and left out, and why.
+    """
+    minutes = (minutes or "").strip().lower()
     try:
-        t = datetime.strptime(time_str, "%H:%M:%S").time()
-        # check if minutes is between 28 and 31
-        if 28 <= t.minute <= 31:
-            return True
+        wanted = None if minutes in ("", "all") else matcher.parse_minutes(minutes)
     except ValueError:
-        pass
-    return False
-
-# === TIMEFRAME SCANNER ===
-def scan_folder_for_timeframes(root_folder):
-    """
-    Recursively scans the root folder for valid Musicolet screenshots.
-    Groups them tightly into a hierarchical tree: Year -> Month -> Week -> Files.
-    Returns: A nested dictionary structure.
-    """
+        raise ValueError(f"Can't read minutes '{minutes}'. Use e.g. 29, 28-31 or all.")
+    stats = {} if stats is None else stats
+    stats.update(images=0, kept=0, outside_minutes=0, no_timestamp=0, dated_by_file=0, truncated=False)
     tree = {}
     MAX_FILES_SCANNED = 150_000
     total_scanned = 0
 
-    # Recursively traverse directory
     for dirpath, _, filenames in os.walk(root_folder):
         total_scanned += len(filenames)
         if total_scanned > MAX_FILES_SCANNED:
             print(f"[Scanner] WARNING: Exceeded {MAX_FILES_SCANNED} files. Stopping scan.")
+            stats["truncated"] = True
             break
 
         for f in filenames:
-            if not f.lower().endswith((".png", ".jpg", ".jpeg")):
+            if Path(f).suffix.lower() not in matcher.IMAGE_TYPES:
                 continue
-                
-            # Filter by matching Time Range (the vital X:29 rule)
-            capture_time = extract_time_from_filename(f)
-            if not is_within_time_range(capture_time):
-                continue
-                
-            # Extract Date for Grouping
-            date_info = extract_date_from_filename(f)
-            if not date_info:
-                continue
-                
-            year, month, day = date_info
-            
-            # Use Python's built-in ISO calendar for strict standard weeks
-            try:
-                 date_obj = datetime(year, month, day)
-                 iso_year, iso_week, iso_day = date_obj.isocalendar()
-            except ValueError:
-                 continue
-                 
-            # Name Formatting
-            month_name = date_obj.strftime("%B") # e.g., 'May'
-            
-            # F11: Disambiguate ISO weeks crossing year boundaries
-            if iso_year != year:
-                week_name = f"Week {iso_week} (ISO {iso_year})"
-            else:
-                week_name = f"Week {iso_week}"
-            
+            stats["images"] += 1
             absolute_path = os.path.join(dirpath, f)
-            
-            # Construct the nested dictionary
-            if year not in tree:
-                tree[year] = {}
-            if month_name not in tree[year]:
-                tree[year][month_name] = {}
-            if week_name not in tree[year][month_name]:
-                tree[year][month_name][week_name] = []
-                
-            tree[year][month_name][week_name].append({
+            date_obj, source = matcher.capture_time(Path(absolute_path))
+            if source != "filename":
+                # The file's own date is good enough to group by, but its minute means nothing.
+                if wanted is not None:
+                    stats["no_timestamp"] += 1
+                    continue
+                stats["dated_by_file"] += 1
+            if wanted is not None and date_obj.minute not in wanted:
+                stats["outside_minutes"] += 1
+                continue
+            stats["kept"] += 1
+
+            year = date_obj.year
+            iso_year, iso_week, _ = date_obj.isocalendar()
+            month_name = MONTH_ORDER[date_obj.month - 1]
+            # F11: Disambiguate ISO weeks crossing year boundaries
+            week_name = f"Week {iso_week}" + (f" (ISO {iso_year})" if iso_year != year else "")
+
+            tree.setdefault(year, {}).setdefault(month_name, {}).setdefault(week_name, []).append({
                 "filepath": absolute_path,
                 "filename": f,
-                "capture_time": capture_time,
-                "date_object": date_obj.strftime("%Y-%m-%d") # for sorting if necessary
+                "capture_time": date_obj.strftime("%H:%M:%S"),
+                "date_object": date_obj.strftime("%Y-%m-%d")
             })
-            
+
     # F14: Sort: years ascending, months in calendar order, weeks ascending
-    MONTH_ORDER = ["January","February","March","April","May","June",
-                   "July","August","September","October","November","December"]
     sorted_tree = {}
     for year in sorted(tree.keys()):
         sorted_tree[year] = {}
@@ -331,7 +301,7 @@ def scan_folder_for_timeframes(root_folder):
                 # Sort files within each week chronologically by filename
                 sorted_tree[year][month][week] = sorted(
                     tree[year][month][week],
-                    key=lambda f: f['filename']
+                    key=lambda f: (f['date_object'], f['capture_time'], f['filename'])
                 )
 
     print(f"[Scanner] Hierarchy complete.")
@@ -396,145 +366,75 @@ def extract_song_info(ocr_text: str, anchor_keyword: str = "musicolet"):
     return None
 
 # === MAIN PROCESSING PIPELINE ===
-def process_groups(groups_dict: dict, anchor_keyword: str = "Musicolet", use_full_image: bool = False, crop_box_override=None):
+def check_languages(lang: str):
+    """Fail clearly up front instead of returning thousands of unread screenshots."""
+    if not re.fullmatch(r"\w+(\+\w+)*", lang):
+        raise ValueError("Languages look like eng or eng+jpn.")
+    missing = set(lang.split("+")) - set(pytesseract.get_languages(config=""))
+    if missing:
+        raise ValueError(f"Tesseract language data not installed: {', '.join(sorted(missing))}")
+
+
+def process_screenshot(filepath, anchor_keyword, mode, custom, lang):
+    """One result card, or None when there is no sign of music. Errors become cards too."""
+    captured, _ = matcher.capture_time(Path(filepath))
+    entry = {
+        "filepath": filepath, "filename": os.path.basename(filepath),
+        "capture_time": captured.strftime("%H:%M:%S"), "date_object": captured.strftime("%Y-%m-%d"),
+        "extracted_text": "", "best_match": None, "score": 0,
+        "status": "review", "reason": "", "candidates": [],
+    }
+    try:
+        with Image.open(filepath) as img:
+            gray = crop_image(img, mode, custom)
+        bw = binarize(gray)
+        big = matcher.enhance(gray)
+        first = lang.split("+")[0]
+        attempts = [lambda: matcher.ocr(bw, first), lambda: matcher.ocr(big, first)]
+        if lang != first:
+            attempts.append(lambda: matcher.ocr(big, lang))
+        status, reason, lines, ranked = matcher.best_reading(attempts, _library_songs, anchor_keyword)
+    except Exception as exc:
+        entry["reason"] = f"Could not read this screenshot: {exc}"
+        return entry
+    if status == "no_match":
+        return None
+    entry.update(
+        status=status, reason=reason,
+        # For a match, show the text it was based on, wherever that was on the screen.
+        extracted_text=" ".join(lines[ranked[0]["line"]:ranked[0]["line"] + 2]) if status == "matched"
+        else extract_song_info("\n".join(lines), anchor_keyword) or " ".join(lines[:3]),
+        score=round(ranked[0]["total"], 1) if ranked else 0,
+        best_match=ranked[0]["song"] if status == "matched" else None,
+        candidates=[c["song"] for c in matcher.suggestions(ranked, 3)] if status == "review" else [])
+    return entry
+
+
+def process_groups(groups_dict: dict, anchor_keyword: str = "Musicolet", crop_mode: str = "default",
+                   custom_crop=None, lang: str = "eng"):
     """
-    Groups: { 'Year_Month_Week': [filepaths] }
+    Groups: { 'Year_Month_Week': [filepaths] } -> { group: [result cards] }
+    best_match is only set when both title and artist fit. Everything else is returned
+    with status "review" and suggestions, so a guess never reaches a playlist by itself.
     """
-    db_songs = get_full_library()
-    print(f"\n[Pipeline] Initializing OCR batch processing...")
-    print(f"[Pipeline] Anchor: '{anchor_keyword}' | Library Size: {len(db_songs)} records")
-    
-    if not db_songs:
-        print("[Pipeline] CRITICAL: Library is empty! Aborting processing to prevent zero-score spam.")
-        return {}
+    if not get_full_library():
+        raise ValueError("Your library is empty. Import an M3U of your music library first.")
+    check_languages(lang)
+    print(f"\n[Pipeline] Player: '{anchor_keyword}' | Library: {len(_library_songs)} songs | Area: {crop_mode}")
 
     all_results = {}
-    
-    # Determine which crop to use for this batch
-    effective_crop = None if use_full_image else (crop_box_override or CROP_BOX_DEFAULT)
-    print(f"[Pipeline] Mode: {'Full Image' if not effective_crop else f'Cropped {effective_crop}'}")
-    
-    anchor_lower = anchor_keyword.lower()
-    
-    for group_name, file_paths in groups_dict.items():
-        # F13: Sort results chronologically by filename within groups
-        sorted_filepaths = sorted(file_paths, key=lambda p: os.path.basename(p))
-        
-        print(f"\n=== Processing Group: {group_name} ({len(sorted_filepaths)} files) ===")
-        group_results = []
-        processed_count = 0
-        valid_anchor_count = 0
-        
-        for filepath in sorted_filepaths:
-            if not os.path.exists(filepath):
-                 print(f"[Pipeline] Warning: Selected file missing -> {filepath}")
-                 continue
-                 
-            f = os.path.basename(filepath)
-            capture_time = extract_time_from_filename(f)
-            
-            processed_count += 1
-            print(f"\n[Pipeline] Image [{processed_count}/{len(sorted_filepaths)}]: {f}")
-            print(f" -> Time '{capture_time}' is within target range. Running OCR...")
-            
-            # 2. Image Processing & OCR
-            try:
-                with Image.open(filepath) as img:
-                    if not effective_crop:
-                        cropped = img
-                    else:
-                        # Ensure crop box is within actual image bounds to prevent PIL errors
-                        w, h = img.size
-                        l, t, r, b = effective_crop
-                        safe_crop = (min(l, w), min(t, h), min(r, w), min(b, h))
-                        cropped = img.crop(safe_crop)
-                    
-                    # F06: Dark Mode Binarization Fix
-                    gray = cropped.convert("L")
-                    median_brightness = _image_median_brightness(gray)
-                    threshold = 128
-                    if median_brightness < threshold:
-                        # Invert for dark backgrounds
-                        bw = gray.point(lambda p: 0 if p > threshold else 255)
-                    else:
-                        bw = gray.point(lambda p: 255 if p > threshold else 0)
-
-                    
-                    # F05/F09: OCR Config & Timeout
-                    try:
-                        text = pytesseract.image_to_string(bw, config=OCR_CONFIG, timeout=15)
-                    except Exception as ocr_exc:
-                        print(f" -> OCR timeout/error on {f}: {ocr_exc}")
-                        text = ""
-            except Exception as e:
-                text = ""
-                print(f" -> Image Processing Error: {e}")
-                
-            text_lines_for_gate = [l.strip() for l in text.splitlines() if l.strip()]
-            has_anchor = False
-            for _gi, _gl in enumerate(text_lines_for_gate):
-                _gll = _gl.lower()
-                if anchor_lower in _gll or fuzz.partial_ratio(anchor_lower, _gll) >= 58:
-                    has_anchor = True
-                    break
-                # Check adjacent lines joined (catches OCR line-break splits)
-                if _gi + 1 < len(text_lines_for_gate):
-                    _combined = (_gll + text_lines_for_gate[_gi + 1].lower()).replace(" ", "")
-                    if fuzz.partial_ratio(anchor_lower, _combined) >= 58:
-                        has_anchor = True
-                        break
-
-            
-            if not has_anchor:
-                 print(f" -> '{anchor_keyword}' keyword not found. Skipping.")
-                 continue
-                 
-            valid_anchor_count += 1
-            print(f" -> '{anchor_keyword}' keyword verified! Extracting info...")
-                 
-            # 3. Text Extraction
-            extracted_song = extract_song_info(text, anchor_keyword)
-            best_match = None
-            score = 0
-            if extracted_song:
-                 cleaned_text = clean_ocr_string(extracted_song)
-                 if len(cleaned_text) >= 3 and db_songs:
-                      best_match, score, _ = process.extractOne(cleaned_text, db_songs, scorer=fuzz.token_set_ratio)
-                 
-                 # Robust Diagnostic Logging (A01 + B04)
-                 print(f" -> OCR Extracted: '{cleaned_text}'")
-                 if best_match:
-                     print(f" -> Match Found: '{best_match}' (Confidence: {score:.1f}%)")
-                 else:
-                     print(f" -> No Match Found (Score: 0)")
-            else:
-                 extracted_song = "Error: Could not extract string"
-                 print(" -> Error: Blank OCR string.")
-
-                
-            result_entry = {
-                "filepath": filepath,
-                "filename": f,
-                "capture_time": capture_time,
-                "extracted_text": extracted_song,
-                "best_match": best_match,
-                "score": score
-            }
-            # Only include results with a match or at least extractable text.
-            # Score=0 + no match = extraction failed = unactionable noise card.
-            if best_match is not None or (extracted_song and not extracted_song.startswith("Error:")):
-                group_results.append(result_entry)
-            else:
-                print(f" -> Skipping noise card (no match, failed extraction): {f}")
-
-            
-        extraction_failures = valid_anchor_count - len(group_results)
-        print(f"\n[Pipeline] Group '{group_name}': {len(group_results)} matched cards, "
-              f"{processed_count - valid_anchor_count} skipped (no anchor), "
-              f"{extraction_failures} skipped (extraction/match failed).")
-        all_results[group_name] = group_results
-
-
+    with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) - 1)) as pool:
+        for group_name, file_paths in groups_dict.items():
+            present = [p for p in file_paths if os.path.exists(p)]
+            if len(present) < len(file_paths):
+                print(f"[Pipeline] Warning: {len(file_paths) - len(present)} selected files no longer exist.")
+            cards = [c for c in pool.map(
+                lambda p: process_screenshot(p, anchor_keyword, crop_mode, custom_crop, lang), present) if c]
+            cards.sort(key=lambda c: (c["date_object"], c["capture_time"], c["filename"]))
+            all_results[group_name] = cards
+            sure = sum(c["status"] == "matched" for c in cards)
+            print(f"[Pipeline] {group_name}: {len(present)} read, {sure} matched, "
+                  f"{len(cards) - sure} need checking, {len(present) - len(cards)} without music.")
     return all_results
 
 # === M3U GENERATION ===
@@ -544,27 +444,8 @@ def get_m3u_mapping():
     if not os.path.exists(M3U_TEMPLATE_PATH):
         return mapping
         
-    with open(M3U_TEMPLATE_PATH, "r", encoding="utf-8-sig") as f:
-        lines = f.readlines()
-
-        
-    for i in range(len(lines) - 1):
-        if lines[i].startswith("#EXTINF"):
-            info_parts = lines[i].split(",", 1)
-            if len(info_parts) == 2:
-                # Assuming format is exact Artist - Title
-                key = info_parts[1].strip()
-                # Scan forward past blank lines to find the actual path
-                path_idx = i + 1
-                while path_idx < len(lines) and not lines[path_idx].strip():
-                    path_idx += 1
-                if path_idx < len(lines):
-                    path = lines[path_idx].strip()
-                    if path and not path.startswith("#"):
-                        mapping[key] = (lines[i].strip(), path)
-                    else:
-                        print(f"[Mapping] Warning: Skipped entry with no valid path: {key!r}")
-
+    for name, path, extinf in matcher.read_m3u(M3U_TEMPLATE_PATH):
+        mapping[name] = (extinf, path)
     return mapping
 
 def generate_m3u_groups(grouped_matches, output_dir: str = None):
@@ -623,52 +504,56 @@ def generate_m3u_groups(grouped_matches, output_dir: str = None):
     
     return output_paths
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description="X:29 Pipeline CLI")
-    parser.add_argument("--input", type=str, help="Absolute path to the screenshots folder")
-    parser.add_argument("--output", type=str, default="validated_songs.m3u", help="Output M3U filename")
-    parser.add_argument("--anchor", type=str, default="Musicolet", help="The name of the music player to OCR anchor to")
-    parser.add_argument("--full-image", action="store_true", help="Scan the full screenshot instead of the default notification crop box")
-    parser.add_argument("--no-ui", action="store_true", help="Run headlessly without the Web UI")
+    parser.add_argument("--input", type=str, help="Path to the screenshots folder")
+    parser.add_argument("--library", type=str, help="M3U of your music library; imported before processing")
+    parser.add_argument("--output", type=str, default=OUTPUT_DIR, help="Folder for the playlists")
+    parser.add_argument("--anchor", type=str, default="Musicolet", help="Name of the music player shown in the screenshots")
+    parser.add_argument("--minutes", type=str, default=DEFAULT_MINUTES,
+                        help=f"Minutes of the hour to keep, or 'all' (default: {DEFAULT_MINUTES})")
+    parser.add_argument("--region", type=str, help="Area to read as left,top,right,bottom in percent, e.g. 0,10,100,35")
+    parser.add_argument("--full-image", action="store_true", help="Read the full screenshot")
+    parser.add_argument("--lang", type=str, default="eng", help="Tesseract languages, e.g. eng+jpn")
+    parser.add_argument("--no-ui", action="store_true", help="Run without the web UI")
     args = parser.parse_args()
 
     if args.no_ui and args.input:
-        import sys
-        print(f"[CLI] Scanning: {args.input}")
-        tree = scan_folder_for_timeframes(args.input)
+        if not os.path.isdir(args.input):
+            sys.exit(f"[CLI] Not a folder: {args.input}")
+        mode, custom = ("full", None) if args.full_image else ("default", None)
+        try:
+            if args.region:
+                mode, custom = "percent", [float(v) for v in args.region.split(",")]
+                get_crop_box(1000, 1000, mode, custom)
+            if args.library:
+                build_library_from_m3u(args.library)
+            stats = {}
+            tree = scan_folder_for_timeframes(args.input, args.minutes, stats)
+            print(f"[CLI] {stats['images']} images: {stats['kept']} to process, "
+                  f"{stats['outside_minutes']} outside minutes {args.minutes}, "
+                  f"{stats['no_timestamp']} without a time in their name.")
+            groups = {f"{year}_{month}_{week}": [s["filepath"] for s in shots]
+                      for year, months in tree.items() for month, weeks in months.items()
+                      for week, shots in weeks.items()}
+            if not groups:
+                print("[CLI] Nothing to process. Use --minutes all to include every screenshot.")
+                return
+            results = process_groups(groups, args.anchor, mode, custom, args.lang)
+        except (ValueError, OSError) as exc:
+            sys.exit(f"[CLI] {exc}")
 
-        # F08: Flatten tree into groups for CLI mode
-        cli_groups = {}
-        for year, months in tree.items():
-            for month, weeks in months.items():
-                for week, shots in weeks.items():
-                    group_key = f"{year}_{month}_{week}"
-                    cli_groups[group_key] = [s['filepath'] for s in shots]
-
-        if not cli_groups:
-            print("[CLI] No valid screenshots found.")
-            sys.exit(0)
-
-        total_files = sum(len(v) for v in cli_groups.values())
-        print(f"[CLI] Found {total_files} files across {len(cli_groups)} groups.")
-
-        # Process all groups
-        all_results = process_groups(cli_groups, args.anchor, args.full_image)
-
-        # Extract matches
-        grouped_matches = {}
-        for group_name, results in all_results.items():
-            matches = [r['best_match'] for r in results if r['best_match']]
-            if matches:
-                grouped_matches[group_name] = matches
-
-        if grouped_matches:
-            out_paths = generate_m3u_groups(grouped_matches, output_dir=args.output)
-            print(f"[CLI] Exported {len(out_paths)} M3U files:")
-
-            for p in out_paths:
-                print(f"  {p}")
-        else:
-            print("[CLI] No songs matched to export.")
+        matches = {g: [c["best_match"] for c in cards if c["best_match"]] for g, cards in results.items()}
+        for path in generate_m3u_groups(matches, output_dir=args.output):
+            print(f"[CLI] Playlist: {path}")
+        unsure = [c for cards in results.values() for c in cards if not c["best_match"]]
+        if unsure:
+            print(f"[CLI] {len(unsure)} left out because the song wasn't certain. Check them in the web UI:")
+            for c in unsure:
+                print(f"  {c['filename']}  {c['reason']}")
     else:
         print("Please run 'python app.py' to start the Web UI, or use '--no-ui --input <path>' for CLI mode.")
+
+
+if __name__ == "__main__":
+    main()

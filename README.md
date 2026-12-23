@@ -14,17 +14,18 @@ The result was ~20,000 screenshots spanning years of this ritual, with roughly 6
 
 ## ✨ Key Features
 
-- **Automated Timeframe Scanning**: Recursively scans Android screenshot folders and groups images into a strict calendar hierarchy (Year → Month → ISO Week), sorted chronologically.
+- **Automated Timeframe Scanning**: Recursively scans screenshot folders and groups images by Year → Month → ISO Week. Keeps minutes 28–31 of each hour by default (the X:29 ritual); set it to `all` for everything. It always tells you how many images were left out and why.
 - **Advanced OCR Engine**: 
   - Dynamically extracts artist and title from Android notification-area text using a configurable player keyword anchor.
   - Features **Dark Mode Binarization**—automatically detects and inverts dark-background images for high OCR accuracy regardless of OS theme.
   - Robust text handling: supports ALL-CAPS artists, short names (IU, BTS, 10cm), title-casing with apostrophes, and international Unicode characters (CJK, Hangul, accented Latin).
 - **Universal Player Support**: Not limited to any single music player. Type any player name (Spotify, Poweramp, Musicolet) and the engine adapts. Defaults to Musicolet.
-- **Fuzzy Database Matching**: Compares cleaned OCR text against an in-memory library using token-set-ratio matching (`rapidfuzz`) to resolve the exact local audio file path.
+- **Careful Matching**: Fills in a song only when both its title and artist fit the text on the player card, allowing for cut-off titles, lost spaces and misread playback buttons. Anything less certain is marked **Needs checking**, with suggestions when there are good ones.
+- **Area Marker**: Drag a box over one of your own screenshots to choose and measure the area to read.
 - **Visual Validation UI**: A modern, glassmorphism-styled web interface for reviewing OCR "vision previews", verifying match confidence scores, manually correcting matches, and removing false positives.
 - **Confidence Score Sorting**: Instantly sort results by lowest confidence to surface weak matches for correction, or revert to chronological order—without losing any manual edits.
-- **Bulk M3U Export**: Generates relative-path `.m3u` playlists grouped by capture timeframe, with case-insensitive fallbacks and unresolved-song reporting.
-- **Headless CLI Mode**: Process thousands of images silently from the terminal.
+- **Bulk M3U Export**: Generates `.m3u` playlists grouped by capture timeframe, using the paths from your library file. Warns you about screenshots without a song before exporting.
+- **Headless CLI Mode**: Process thousands of images from the terminal.
 
 ## 🖥️ UI Showcase
 
@@ -86,39 +87,58 @@ The result was ~20,000 screenshots spanning years of this ritual, with roughly 6
 ### Phase 1: Initial Library Setup
 1. **Export from Phone**: In your music player app, export a full backup M3U playlist of your entire library and place that file in the project root.
 2. **Start the Web Server**: `python app.py`
-3. **Import to Pipeline**: At `http://localhost:8080`, select your `.m3u` file from the dropdown and click **Import M3U**.
+3. **Import to Pipeline**: At `http://localhost:8080`, select your `.m3u` file from the dropdown and click **Import M3U**. The previous library is kept as a dated `.bak` file in the project folder.
 
 ### Phase 2: Processing Screenshots
 
-#### Universal Adaptability & OCR Region Options
-By default, the system extracts text from a specific bounding box `(0, 174, 720, 528)` optimized for standard Android notification-area screenshots on 720p screens.
+#### Choosing the area to read
+**Crop Mode** sets which part of each screenshot is read:
 
-To accommodate different devices or layouts, the web interface provides a flexible **Crop Mode** dropdown:
+| Mode | Use it when |
+|---|---|
+| **Default** | The player is in the notification shade. The area scales with the screenshot's width. |
+| **1080p / 1440p** | You want the older fixed areas for those screens. |
+| **Scan Full Image** | The player can be anywhere on the screen. Slower. |
+| **Custom Dimensions** | You know the exact pixels: Left, Top, Right, Bottom. |
+| **My Marked Area** | You marked it yourself. Stored in percent, so it also fits other screen sizes. |
 
-1. **Default (720p)**: The standard crop box optimized for 720p displays.
-2. **1080p / 1440p Resolution**: Scaled preset crop boxes designed for higher pixel-density displays.
-3. **Scan Full Image**: Bypasses the crop entirely and scans the whole screenshot. Slightly slower, but universally compatible regardless of scaling.
-4. **Custom Dimensions**: Allows you to enter exact `Left`, `Top`, `Right`, and `Bottom` pixel coordinates to perfectly wrap your specific music player's notification area.
+To mark an area, click **Mark area**, open one of your screenshots and drag a box around the player's name, the song and the artist. The measurements update as you drag. **Use this area** applies it to the app; **Copy** gives you the matching `--region` option for the command line. The screenshot stays in your browser.
 
 #### Processing Steps
-1. Input the absolute path to your `Screenshots` folder and click **Scan Folder**.
-2. Select Years, Months, or Weeks from the generated tree.
-3. Click **Process Selected**. The app crops, OCRs, and fuzzy-matches the songs.
-4. Review the cards. Use the dropdown to manually correct any wrong matches.
-5. Click **Export to M3U** to generate playlist files in the `output/` directory.
+1. Set **Minutes of the hour**: `28-31` (default), a single minute such as `29`, a list such as `0,29`, or `all`.
+2. Set **Text language** if your songs use other scripts, for example `eng+jpn`. Each language needs its Tesseract data installed.
+3. Enter the full path to your screenshots folder and click **Scan Folder**. The line below shows what was found and what was left out.
+4. Select years, months or weeks, then click **Process Selected**.
+5. Go through the cards marked **Needs checking**: click a suggestion, search your library, leave the song empty, or remove the card.
+6. Click **Export to M3U**. Playlists go to the `output/` folder. An existing playlist with the same name is replaced.
+
+If your library file uses relative paths, copy the playlists to the same folder on your phone as that file.
+
+#### Screenshot names
+The date and time are read from the file name, for example `Screenshot_20260105-142930.png` or `Screenshot_2026-01-05-14-29-30.png`. Images without them are included only when minutes is set to `all`, and are grouped by the file's own date, which may be the day it was copied.
 
 ### CLI Mode (Headless)
 ```bash
-python pipeline.py --no-ui --input "C:\path\to\Screenshots"
+# First run: import your library, then process
+python pipeline.py --no-ui --library "my_library.m3u" --input "path/to/Screenshots"
 
-# With a different music player
-python pipeline.py --no-ui --anchor "Spotify" --full-image --input "C:\path\to\Screenshots"
+# Every screenshot, another player, a marked area
+python pipeline.py --no-ui --minutes all --anchor "Poweramp" --region 0,10,100,35 --input "path/to/Screenshots"
 ```
+Only confident matches are exported; the rest are listed so you can check them in the web app. `python pipeline.py --help` shows every option.
+
+## 🎯 Accuracy and limits
+On two samples of 120 real screenshots from one phone (Infinix Hot 20, Musicolet), about 30% were matched, 10% needed checking and 60% showed no match. Comparing matches with the text read from the card turned up one wrong match in the first sample, since fixed, and none in the second. Other phones and players may do better or worse.
+
+- A song that isn't in your library can't be matched. If you own a different version of it, that version may be chosen.
+- "No match" can also mean the text couldn't be read.
+- Songs without an artist in the library always need checking.
 
 ## 🔐 Security & Constraints
-- **Local Sandbox**: CORS locked to `localhost:8080`.
-- **Path Traversal Defense**: The `/api/image` endpoint validates against arbitrary file reads.
-- **XSS Protection**: All dynamically rendered data is securely escaped.
+- **This computer only**: The app listens on `127.0.0.1` and answers only to `localhost`, so other devices on your network can't reach it.
+- **Your images stay local**: Screenshots are read on your computer. The page loads its font from Google Fonts; nothing else is requested from the internet.
+- **File access**: `/api/image` only opens image files, and imports must be in the project folder.
+- **XSS Protection**: Text from screenshots and playlists is escaped before it is shown.
 
 ---
 *Built to bring order to spontaneous musical discoveries.*

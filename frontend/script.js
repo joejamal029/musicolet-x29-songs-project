@@ -114,7 +114,7 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        const confirmOverwrite = confirm("WARNING: Importing an M3U backup will overwrite your existing songs_full_info.csv database.\n\nAre you sure you want to reconstruct the library?");
+        const confirmOverwrite = confirm("WARNING: Importing an M3U backup replaces the current library. A dated backup of the current one is kept in the project folder.\n\nContinue?");
         if (!confirmOverwrite) {
             return;
         }
@@ -189,13 +189,16 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await fetch('/api/scan_folder', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ input_folder: folder })
+                body: JSON.stringify({
+                    input_folder: folder,
+                    minutes: document.getElementById('minutesInput').value.trim() || "all"
+                })
             });
 
             const data = await res.json();
             
             if(res.ok) {
-                status.innerText = "Scan complete. Select timeframes below.";
+                status.innerText = describeScan(data.stats);
                 renderTree(data.tree, treeGrid);
                 treeContainer.classList.remove('hidden');
             } else {
@@ -218,7 +221,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const cropMode = document.getElementById('cropModeSelect').value;
         const useFullImage = (cropMode === 'full');
         let customCrop = null;
-        if (cropMode === 'custom') {
+        if (cropMode === 'percent') {
+            customCrop = savedArea();
+            if (!customCrop) {
+                status.innerText = "Mark an area first, using the Mark area button.";
+                return;
+            }
+        } else if (cropMode === 'custom') {
             customCrop = [
                 parseInt(document.getElementById('cropL').value) || 0,
                 parseInt(document.getElementById('cropT').value) || 0,
@@ -254,7 +263,8 @@ document.addEventListener('DOMContentLoaded', () => {
                     anchor_keyword: anchorKeyword,
                     use_full_image: useFullImage,
                     crop_mode: cropMode,
-                    custom_crop: customCrop
+                    custom_crop: customCrop,
+                    lang: document.getElementById('langInput').value.trim() || "eng"
                 })
             });
 
@@ -262,7 +272,10 @@ document.addEventListener('DOMContentLoaded', () => {
             
             if(res.ok) {
                 targetResults = data.results; // Now a dict of groups
-                status.innerText = `Successfully OCR processed ${totalFiles} images.`;
+                const cards = Object.values(targetResults).flat();
+                const sure = cards.filter(c => c.status === 'matched').length;
+                status.innerText = `Read ${totalFiles} screenshots: ${sure} matched, ${cards.length - sure} need checking, ` +
+                    `${totalFiles - cards.length} without music.`;
                 renderResultsGrouped(targetResults, {
                     useFullImage,
                     cropMode,
@@ -284,12 +297,17 @@ document.addEventListener('DOMContentLoaded', () => {
     exportBtn.addEventListener('click', async () => {
         // Collect all currently selected matches, grouped structurally
         const groupedMatches = {};
+        const known = new Set(fullLibrary.map(s => s.toLowerCase()));
+        const unknown = [];
+        let blank = 0;
         
         const groupSections = document.querySelectorAll('.group-section');
         groupSections.forEach(section => {
             const groupName = section.dataset.group;
             const inputs = section.querySelectorAll('.song-input');
-            const matches = Array.from(inputs).map(i => i.value).filter(v => v !== "");
+            const matches = Array.from(inputs).map(i => i.value.trim()).filter(v => v !== "");
+            blank += inputs.length - matches.length;
+            matches.forEach(m => { if (!known.has(m.toLowerCase())) unknown.push(m); });
             if (matches.length > 0) {
                 groupedMatches[groupName] = matches;
             }
@@ -299,6 +317,11 @@ document.addEventListener('DOMContentLoaded', () => {
             alert("No songs to export.");
             return;
         }
+
+        const warnings = [];
+        if (blank) warnings.push(`${blank} screenshot(s) have no song chosen and will be left out.`);
+        if (unknown.length) warnings.push(`Not in your library, so they won't play:\n${unknown.slice(0, 10).join("\n")}`);
+        if (warnings.length && !confirm(warnings.join("\n\n") + "\n\nExport anyway?")) return;
 
         // F23: Prevent double-submission
         exportBtn.disabled = true;
@@ -375,7 +398,7 @@ function renderResultsGrouped(groupedResults, cropSettings = {}) {
     let cropQueryParams = `&use_full_image=${useFullImage}`;
     if (!useFullImage) {
         cropQueryParams += `&crop_mode=${cropMode}`;
-        if (cropMode === 'custom' && customCrop) {
+        if (customCrop) {
             cropQueryParams += `&l=${customCrop[0]}&t=${customCrop[1]}&r=${customCrop[2]}&b=${customCrop[3]}`;
         }
     }
@@ -395,7 +418,7 @@ function renderResultsGrouped(groupedResults, cropSettings = {}) {
         // Create Header
         const header = document.createElement('h3');
         // F19: Escaped groupName via innerHTML to avoid double-encoding
-        header.innerHTML = `🗂️ ${esc(groupName)} (${results.length} songs)`;
+        header.innerHTML = `🗂️ ${esc(groupName)} (${results.length} screenshots)`;
         header.style.marginBottom = "1rem";
         header.style.paddingBottom = "0.5rem";
         header.style.borderBottom = "1px solid rgba(255,255,255,0.1)";
@@ -424,7 +447,7 @@ function renderResultsGrouped(groupedResults, cropSettings = {}) {
                 <div class="card-header">
                     <div>
                         <span class="time-badge">${esc(item.capture_time)}</span>
-                        <span class="confidence" style="margin-left: 10px;">Score: ${Math.round(item.score)}</span>
+                        <span class="confidence" style="margin-left: 10px;">${item.status === 'matched' ? `Score: ${Math.round(item.score)}` : 'Needs checking'}</span>
                     </div>
                     <button class="btn-delete" onclick="document.getElementById('card-${autoId}').remove(); updateCountBadge();" title="Remove from M3U">X</button>
                 </div>
@@ -437,8 +460,24 @@ function renderResultsGrouped(groupedResults, cropSettings = {}) {
                     <p><strong>Extracted:</strong> ${esc(item.extracted_text)}</p>
                     <label>Database Match:</label>
                     ${inputHtml}
+                    <div class="suggestions"></div>
                 </div>
             `;
+            if (item.status !== 'matched') {
+                card.classList.add('needs-check');
+                const box = card.querySelector('.suggestions');
+                const input = card.querySelector('.song-input');
+                const note = document.createElement('p');
+                note.textContent = item.reason;
+                box.appendChild(note);
+                (item.candidates || []).forEach(song => {
+                    const pick = document.createElement('button');
+                    pick.type = 'button';
+                    pick.textContent = song;
+                    pick.addEventListener('click', () => { input.value = song; });
+                    box.appendChild(pick);
+                });
+            }
             
             grid.appendChild(card);
             autoId++;
@@ -452,6 +491,26 @@ function renderResultsGrouped(groupedResults, cropSettings = {}) {
     container.classList.remove('hidden');
 }
 
+// The area marked in area.js: [left, top, right, bottom] in percent, or null
+function savedArea() {
+    try {
+        const area = JSON.parse(localStorage.getItem('markedArea'));
+        return Array.isArray(area) && area.length === 4 ? area : null;
+    } catch {
+        return null;
+    }
+}
+
+// Say what was left out, so screenshots never disappear without a reason
+function describeScan(s) {
+    const parts = [`${s.images} images found, ${s.kept} to choose from.`];
+    if (s.outside_minutes) parts.push(`${s.outside_minutes} left out: taken outside the chosen minutes.`);
+    if (s.no_timestamp) parts.push(`${s.no_timestamp} left out: no date and time in their name.`);
+    if (s.dated_by_file) parts.push(`${s.dated_by_file} have no date in their name, so the file's date is used.`);
+    if (s.truncated) parts.push("The folder is too large; only part of it was scanned.");
+    return parts.join(" ");
+}
+
 function updateCountBadge() {
     const remaining = document.querySelectorAll('.card').length;
     document.getElementById('countBadge').innerText = `(${remaining})`;
@@ -462,7 +521,7 @@ function renderTree(treeData, container) {
     container.innerHTML = '';
     
     if (Object.keys(treeData).length === 0) {
-        container.innerHTML = '<em>No valid screenshots found in timeframes.</em>';
+        container.innerHTML = '<em>No screenshots to show. Set the minutes to "all" to include every screenshot.</em>';
         return;
     }
 

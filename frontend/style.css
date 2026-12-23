@@ -280,3 +280,39 @@ input.song-input:focus {
     padding: 2px 6px;
     border-radius: 12px;
 }
+
+/* Scan options */
+.options-row { align-items: center; flex-wrap: wrap; margin-bottom: 1rem; }
+.options-row label { font-size: 0.9rem; color: var(--text-muted); }
+.options-row input[type="text"] { flex: 1; min-width: 90px; }
+
+/* Cards that need a decision */
+.card.needs-check { border-color: #f59e0b; }
+.suggestions p { margin: 0.5rem 0; font-size: 0.8rem; color: #fbbf24; }
+.suggestions button {
+    display: block; width: 100%; margin-top: 0.35rem; padding: 0.45rem 0.6rem; text-align: left; cursor: pointer;
+    color: inherit; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--glass-border); border-radius: 6px;
+}
+.suggestions button:hover, .suggestions button:focus-visible { background: rgba(255, 255, 255, 0.14); }
+
+/* Area marker */
+.area-dialog {
+    margin: auto; width: min(960px, 94vw); height: min(860px, 92vh); padding: 1.5rem; box-sizing: border-box;
+    color: inherit; background: #0f172a; border: 1px solid var(--glass-border); border-radius: 16px;
+}
+.area-dialog[open] { display: flex; gap: 1.5rem; }
+.area-dialog::backdrop { background: rgba(0, 0, 0, 0.65); }
+.area-side { flex: 0 0 300px; overflow-y: auto; text-align: left; }
+.area-side p, .area-side label { font-size: 0.9rem; color: var(--text-muted); }
+.area-side input[type="file"] { width: 100%; margin: 1rem 0; }
+.area-stage { flex: 1; min-width: 0; min-height: 0; display: flex; justify-content: center; align-items: center; }
+.area-stage canvas { max-width: 100%; max-height: 100%; cursor: crosshair; touch-action: none; }
+.area-table { width: 100%; margin-bottom: 1rem; font-variant-numeric: tabular-nums; }
+.area-table th { text-align: left; font-weight: 400; }
+.area-copy, .area-actions { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+.area-actions { margin-top: 1.25rem; }
+.area-copy input { flex: 1; min-width: 0; }
+.area-dialog button:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (max-width: 720px) { .area-dialog[open] { flex-direction: column; } .area-side { flex: none; } }
+.crop-settings select { min-width: 0; }
+#markAreaBtn { padding: 0.5rem 0.75rem; white-space: nowrap; }

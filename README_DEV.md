@@ -37,10 +37,14 @@ A companion application—**M3U Haven**—provides large-scale manipulation of M
 - **Strict Pathing Limits**: `os.walk` capped at 150k files to accommodate massive screenshot libraries.
 - **Tesseract Configuration**: `--oem 1 --psm 6`, tuned for uniform notification text blocks.
 - **Visual Binarization**: Optimized histogram-based median brightness calculation. If `< 128` (dark mode), the image is inverted before OCR.
-- **Universal OCR Anchor**: The player keyword is fully parameterized. Defaults to "Musicolet". Includes a **Fuzzy Anchor Gate** (tuned to 58%) to robustly catch the keyword despite stylistically diverse player fonts or mild read errors.
-- **OCR Length Gate**: Tuned to **3 characters** to preserve extremely short artist or track names (e.g., "IU", "BTS") before database matching.
-- **Crop Box Guard**: Evolves past the static box. Defaults to `(0, 174, 720, 528)` (720p), but the API accepts dynamic `CROP_PRESETS` (1080p, 1440p) or manual `[L, T, R, B]` override arrays for complete custom control. A `use_full_image` flag bypasses cropping altogether.
+- **Matcher**: `matcher.py` does the OCR clean-up and song matching for the web app and the command line.
+- **Match rule**: title >= 92 and artist >= 80, taken from different pieces of text at most two lines apart. Names of up to 4 characters must match exactly. Near-ties go to review. Constants are at the top of `matcher.py`.
+- **OCR attempts**: black/white crop, then an enlarged greyscale crop, then the extra languages. It stops at the first confident match.
+- **Result cards**: `status` is `matched` or `review`. `best_match` is `null` for `review`, with `reason` and `candidates` instead. Screenshots without music return no card.
+- **Crop modes**: `default` (scales with width), `1080p`, `1440p`, `full`, `custom` (pixels), `percent`. All go through `pipeline.get_crop_box`, which the preview also uses.
+- **Import safety**: The M3U is parsed before anything is overwritten. Backups have dated names, so a scraped `songs_full_info.csv` survives repeated imports.
 - **Security Sandboxing**:
+  - Bound to `127.0.0.1`, with a host check against DNS rebinding. Don't change it to `0.0.0.0`: `/api/image` can read any image on the computer.
   - `esc()` XSS helper for all DOM-injected content.
   - Path traversal guard on `/api/image`.
   - CORS restricted to `localhost:8080`.
@@ -57,6 +61,10 @@ python pipeline.py --no-ui --input "C:\Absolute\Path\To\Screenshots"
 
 # Universal: Different player + full image scan
 python pipeline.py --no-ui --anchor "Spotify" --full-image --input "C:\path\to\Screenshots"
+
+# Tests: generated screenshots only, your library is not touched
+pip install httpx
+python -m unittest discover tests
 ```
 
 *Architected for flawless execution and limitless analytic scalability.*

@@ -1,6 +1,7 @@
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 from PIL import Image
 import io
@@ -57,6 +58,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Only answer to this PC's own names, so a website can't reach the app through a
+# domain that points at 127.0.0.1.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+
 def _safe_image_path(requested_path: str) -> str:
     """
     Validates image path safety:
@@ -80,7 +85,7 @@ def _safe_m3u_path(requested_path: str) -> str:
     """Validates the M3U path is within the project root directory."""
     project_root = pathlib.Path(__file__).parent.resolve()
     p = pathlib.Path(requested_path).resolve()
-    if not str(p).startswith(str(project_root)):
+    if not p.is_relative_to(project_root):
         raise ValueError(
             f"M3U file must be located in the project directory ({project_root}). "
             f"Use /api/list_m3u_files to see available files."
@@ -94,6 +99,7 @@ def _safe_m3u_path(requested_path: str) -> str:
 
 class ScanRequest(BaseModel):
     input_folder: str
+    minutes: str = pipeline.DEFAULT_MINUTES   # "all" keeps every screenshot
 
 from typing import Optional, List
 
@@ -102,7 +108,8 @@ class RunRequest(BaseModel):
     anchor_keyword: str = "Musicolet"
     use_full_image: bool = False
     crop_mode: str = "default"
-    custom_crop: Optional[List[int]] = None # [L, T, R, B]
+    custom_crop: Optional[List[float]] = None  # [L, T, R, B]: pixels for "custom", percent for "percent"
+    lang: str = "eng"
 
 class M3URequest(BaseModel):
     grouped_matches: dict[str, list[str]]
@@ -124,11 +131,15 @@ def read_root():
 
 @app.get("/static/style.css")
 async def get_css():
-    return FileResponse("frontend/style.css", media_type="text/css")
+    return FileResponse(pipeline.PROJECT_DIR / "frontend" / "style.css", media_type="text/css")
 
 @app.get("/static/script.js")
 async def get_js():
-    return FileResponse("frontend/script.js", media_type="application/javascript")
+    return FileResponse(pipeline.PROJECT_DIR / "frontend" / "script.js", media_type="application/javascript")
+
+@app.get("/static/area.js")
+async def get_area_js():
+    return FileResponse(pipeline.PROJECT_DIR / "frontend" / "area.js", media_type="application/javascript")
 
 @app.post("/api/scan_folder")
 def scan_folder(req: ScanRequest):
@@ -138,8 +149,11 @@ def scan_folder(req: ScanRequest):
         raise HTTPException(status_code=400, detail="Path exists but is not a directory. Please provide a folder path, not a file path.")
 
     try:
-        tree = pipeline.scan_folder_for_timeframes(req.input_folder)
-        return {"status": "success", "tree": tree}
+        stats = {}
+        tree = pipeline.scan_folder_for_timeframes(req.input_folder, req.minutes, stats)
+        return {"status": "success", "tree": tree, "stats": stats}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -148,21 +162,11 @@ def run_pipeline(req: RunRequest):
     if not req.groups:
         raise HTTPException(status_code=400, detail="No groups selected.")
     try:
-        # Resolve effective crop box from request
-        crop_box = None
-        if not req.use_full_image:
-            if req.crop_mode == "custom" and req.custom_crop and len(req.custom_crop) == 4:
-                crop_box = tuple(req.custom_crop)
-            else:
-                crop_box = pipeline.CROP_PRESETS.get(req.crop_mode, pipeline.CROP_BOX_DEFAULT)
-
-        results = pipeline.process_groups(
-            req.groups, 
-            req.anchor_keyword, 
-            req.use_full_image, 
-            crop_box_override=crop_box
-        )
+        mode = "full" if req.use_full_image else req.crop_mode
+        results = pipeline.process_groups(req.groups, req.anchor_keyword, mode, req.custom_crop, req.lang)
         return {"status": "success", "results": results}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -215,6 +219,8 @@ def import_m3u(req: ImportM3URequest):
         return {"status": "success", "count": len(library)}
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -228,7 +234,7 @@ def generate_m3u(req: M3URequest):
 
 @app.get("/api/image")
 def get_image(path: str, processed: bool = False, use_full_image: bool = False, 
-              crop_mode: str = "default", l: int = None, t: int = None, r: int = None, b: int = None):
+              crop_mode: str = "default", l: float = None, t: float = None, r: float = None, b: float = None):
     try:
         # F17: Path Security
         path = _safe_image_path(path)
@@ -240,33 +246,10 @@ def get_image(path: str, processed: bool = False, use_full_image: bool = False,
     if processed:
         try:
             with Image.open(path) as img:
-                if use_full_image:
-                    cropped = img
-                else:
-                    # Resolve crop box
-                    if l is not None and t is not None and r is not None and b is not None:
-                        crop_box = (l, t, r, b)
-                    else:
-                        crop_box = pipeline.CROP_PRESETS.get(crop_mode, pipeline.CROP_BOX_DEFAULT)
-                    
-                    if crop_box:
-                        w, h = img.size
-                        cl, ct, cr, cb = crop_box
-                        safe_crop = (min(cl, w), min(ct, h), min(cr, w), min(cb, h))
-                        cropped = img.crop(safe_crop)
-                    else:
-                        cropped = img
-                
-                # F06: Dark Mode Preview Fix (sync with pipeline)
-                gray = cropped.convert("L")
-                median_brightness = pipeline._image_median_brightness(gray)
-                threshold = 128
-                if median_brightness < threshold:
-                    bw = gray.point(lambda p: 0 if p > threshold else 255)
-                else:
-                    bw = gray.point(lambda p: 255 if p > threshold else 0)
-
-                
+                mode = "full" if use_full_image else crop_mode
+                custom = None if None in (l, t, r, b) else [l, t, r, b]
+                # Same functions as the pipeline, so the preview is what the OCR engine sees.
+                bw = pipeline.binarize(pipeline.crop_image(img, mode, custom))
                 buf = io.BytesIO()
                 bw.save(buf, format="PNG")
                 buf.seek(0)
@@ -277,5 +260,5 @@ def get_image(path: str, processed: bool = False, use_full_image: bool = False,
     return FileResponse(path)
 
 if __name__ == "__main__":
-    uvicorn.run("app:app", host="0.0.0.0", port=8080, reload=False)
+    uvicorn.run("app:app", host="127.0.0.1", port=8080, reload=False)
 
